@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Nested lists in Markdown were indented two spaces per level, which nests only under a bullet.**
+  Under `1. ` an item's content starts at the fourth column, so a sub-item indented two spaces ended
+  the numbered list and started a new one (CommonMark 0.31, 5.2). A sub-item is now indented to its
+  parent item's content column -- three spaces under `1. `, two under `- ` -- and an item with no
+  parent item before it is written at the margin instead of four spaces in, where it joined the
+  paragraph above or became a code block.
+
 ## [0.24.2] - 2026-12-02
 
 ### Changed

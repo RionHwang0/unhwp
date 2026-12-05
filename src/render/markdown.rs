@@ -43,6 +43,37 @@ pub struct MarkdownRenderer {
     image_id_to_filename: HashMap<String, String>,
     /// The footnotes referenced in the section being rendered.
     notes: SectionNotes,
+    /// The list items open at the point rendering has reached.
+    open_items: RefCell<OpenItems>,
+}
+
+/// The list items still open at the point the renderer has reached, as (level, the column
+/// their content starts at).
+///
+/// A nested item belongs to the item above it only if it is indented to that item's
+/// content column -- the parent's indentation plus the width of its marker, `1. ` three,
+/// `- ` two (CommonMark 0.31, 5.2). A fixed indentation per level is right under one marker
+/// width and wrong under the others.
+#[derive(Debug, Default)]
+struct OpenItems(Vec<(u8, usize)>);
+
+impl OpenItems {
+    /// Open an item at `level` whose marker is `marker_width` columns wide; returns the
+    /// indentation to write it at. An item nests under the nearest open item of a lower
+    /// level; with none, it is written at the margin.
+    fn open(&mut self, level: u8, marker_width: usize) -> usize {
+        while self.0.last().is_some_and(|&(open, _)| open >= level) {
+            self.0.pop();
+        }
+        let indent = self.0.last().map_or(0, |&(_, column)| column);
+        self.0.push((level, indent + marker_width));
+        indent
+    }
+
+    /// Something other than a list item was written: the list has ended.
+    fn close_all(&mut self) {
+        self.0.clear();
+    }
 }
 
 /// The footnotes of one section: each reference is numbered as it is met, and the bodies are
@@ -63,6 +94,7 @@ impl MarkdownRenderer {
             options,
             image_id_to_filename: HashMap::new(),
             notes: SectionNotes::default(),
+            open_items: RefCell::default(),
         }
     }
 
@@ -78,6 +110,7 @@ impl MarkdownRenderer {
             options: self.options.clone(),
             image_id_to_filename: Self::build_image_mapping(document),
             notes: SectionNotes::default(),
+            open_items: RefCell::default(),
         };
 
         // If heading analysis is enabled, use the analyzer
@@ -104,9 +137,10 @@ impl MarkdownRenderer {
     }
 
     /// Starts counting the footnotes of the section with 0-based `index`.
-    fn begin_section_notes(&self, index: usize) {
+    fn begin_section(&self, index: usize) {
         self.notes.section.set(index + 1);
         self.notes.bodies.borrow_mut().clear();
+        self.open_items.borrow_mut().close_all();
     }
 
     /// A footnote's reference, `[^section-n]`; its text is kept for the definition written
@@ -183,6 +217,7 @@ impl MarkdownRenderer {
                 ..opts.clone()
             },
             notes: SectionNotes::default(),
+            open_items: RefCell::default(),
         };
 
         let mut output = String::new();
@@ -191,7 +226,7 @@ impl MarkdownRenderer {
             output.push_str(&format!("<!-- section {} -->\n\n", section.index));
         }
 
-        renderer.begin_section_notes(section.index);
+        renderer.begin_section(section.index);
         for block in &section.content {
             match block {
                 Block::Paragraph(para) => {
@@ -226,7 +261,7 @@ impl MarkdownRenderer {
             if self.options.section_markers == super::SectionMarkerStyle::Comment {
                 output.push_str(&format!("<!-- section {} -->\n\n", section.index));
             }
-            self.begin_section_notes(section.index);
+            self.begin_section(section.index);
             for block in &section.content {
                 match block {
                     Block::Paragraph(para) => {
@@ -275,7 +310,7 @@ impl MarkdownRenderer {
             if self.options.section_markers == super::SectionMarkerStyle::Comment {
                 output.push_str(&format!("<!-- section {} -->\n\n", section.index));
             }
-            self.begin_section_notes(section.index);
+            self.begin_section(section.index);
             for block in &section.content {
                 match block {
                     Block::Paragraph(para) => {
@@ -409,20 +444,20 @@ impl MarkdownRenderer {
         // List prefix
         let mut is_list_item = style.list_style.is_some();
         if let Some(ref list_style) = style.list_style {
-            let indent = "  ".repeat(style.indent_level as usize);
-            output.push_str(&indent);
-
-            match list_style {
-                ListStyle::Ordered => output.push_str("1. "),
-                ListStyle::Unordered => {
-                    output.push(self.options.list_marker);
-                    output.push(' ');
-                }
-                ListStyle::CustomBullet(c) => {
-                    output.push(*c);
-                    output.push(' ');
-                }
-            }
+            let marker = match list_style {
+                ListStyle::Ordered => "1. ".to_string(),
+                ListStyle::Unordered => format!("{} ", self.options.list_marker),
+                ListStyle::CustomBullet(c) => format!("{c} "),
+            };
+            let indent = self
+                .open_items
+                .borrow_mut()
+                .open(style.indent_level, marker.chars().count());
+            output.push_str(&" ".repeat(indent));
+            output.push_str(&marker);
+        } else if para.has_text_content() || para.is_image_only() {
+            // A paragraph of text ends the list; an empty one is spacing and does not.
+            self.open_items.borrow_mut().close_all();
         }
 
         // Bullet/blockquote mapping: convert leading bullet characters to
@@ -649,6 +684,7 @@ impl MarkdownRenderer {
     /// table follows the one that holds it -- depth first, the order
     /// [`Table::with_nested_tables`] lists them in.
     fn render_table(&self, table: &Table, output: &mut String) {
+        self.open_items.borrow_mut().close_all();
         self.render_table_body(table, output);
         for row in &table.rows {
             for cell in &row.cells {
@@ -1080,6 +1116,60 @@ mod tests {
         let result = renderer.render(&doc).unwrap();
 
         assert!(result.contains("Hello, world!"));
+    }
+
+    fn list_item(text: &str, list_style: ListStyle, level: u8) -> Paragraph {
+        let mut para = Paragraph::text(text);
+        para.style.list_style = Some(list_style);
+        para.style.indent_level = level;
+        para
+    }
+
+    /// A nested item is indented to the content column of the item it belongs to: the width
+    /// of that item's marker (CommonMark 0.31, 5.2) -- three spaces under `1. `, two under
+    /// `- `. Fewer than that under `1. ` and the sub-items end the parent list.
+    #[test]
+    fn test_nested_items_are_indented_to_the_parent_items_content() {
+        let mut doc = Document::new();
+        let mut section = Section::new(0);
+        for para in [
+            list_item("Water levels", ListStyle::Ordered, 0),
+            list_item("North basin", ListStyle::Unordered, 1),
+            list_item("Gauge 7", ListStyle::Ordered, 2),
+            list_item("South basin", ListStyle::Unordered, 1),
+            list_item("Equipment", ListStyle::Ordered, 0),
+        ] {
+            section.push_paragraph(para);
+        }
+        doc.sections.push(section);
+
+        let md = MarkdownRenderer::new(RenderOptions::default())
+            .render(&doc)
+            .unwrap();
+
+        assert!(
+            md.contains(
+                "1. Water levels\n   - North basin\n     1. Gauge 7\n   - South basin\n1. Equipment"
+            ),
+            "got {md:?}"
+        );
+    }
+
+    /// An item with no parent item before it is written at the margin: four spaces after a
+    /// paragraph would make it part of that paragraph, after a blank line a code block.
+    #[test]
+    fn test_an_item_without_a_parent_item_is_not_indented() {
+        let mut doc = Document::new();
+        let mut section = Section::new(0);
+        section.push_paragraph(Paragraph::text("Before."));
+        section.push_paragraph(list_item("Orphan", ListStyle::Unordered, 2));
+        doc.sections.push(section);
+
+        let md = MarkdownRenderer::new(RenderOptions::default())
+            .render(&doc)
+            .unwrap();
+
+        assert!(md.contains("Before.\n\n- Orphan"), "got {md:?}");
     }
 
     /// Two sections, each with a footnote whose body holds brackets.
