@@ -765,52 +765,28 @@ impl MarkdownRenderer {
             return;
         }
 
-        let columns = table.cell_columns();
+        // The alignments come from where the cells start, whichever positions they are written in.
+        let starts = lay_out(table, total_cols, false);
+        let written = lay_out(
+            table,
+            total_cols,
+            self.options.table_fallback == TableFallback::Repeat,
+        );
 
-        // With `TableFallback::Repeat`, every grid position a merge covers carries the text of
-        // the cell that owns it; otherwise only the owning position does.
-        let repeated: Option<Vec<Vec<Option<String>>>> =
-            (self.options.table_fallback == TableFallback::Repeat).then(|| {
-                let mut grid = vec![vec![None; total_cols]; table.rows.len()];
-                for (row_idx, (row, cols)) in table.rows.iter().zip(&columns).enumerate() {
-                    for (cell, &col) in row.cells.iter().zip(cols) {
-                        let text = self.render_cell_content(cell).trim().to_string();
-                        let row_end =
-                            (row_idx + cell.rowspan.max(1) as usize).min(table.rows.len());
-                        let col_end = (col + cell.colspan.max(1) as usize).min(total_cols);
-                        for grid_row in &mut grid[row_idx..row_end] {
-                            for slot in &mut grid_row[col..col_end] {
-                                *slot = Some(text.clone());
-                            }
-                        }
-                    }
-                }
-                grid
-            });
-
-        for (row_idx, (row, cols)) in table.rows.iter().zip(columns).enumerate() {
-            let mut slots: Vec<Option<&TableCell>> = vec![None; total_cols];
-            for (cell, col) in row.cells.iter().zip(cols) {
-                slots[col] = Some(cell);
-            }
-
+        // Each cell is rendered once, where it is first written: a merged cell written into
+        // several positions is one cell, and rendering it registers its footnotes.
+        let mut rendered: HashMap<*const TableCell, String> = HashMap::new();
+        for (row_idx, (slots, written)) in starts.iter().zip(&written).enumerate() {
             let mut row_output = String::from("|");
-            if let Some(grid) = &repeated {
-                for text in &grid[row_idx] {
-                    match text {
-                        Some(text) => row_output.push_str(&format!(" {text} |")),
-                        None => row_output.push_str(" |"),
+            for slot in written {
+                match slot {
+                    Some(cell) => {
+                        let text = rendered
+                            .entry(std::ptr::from_ref(*cell))
+                            .or_insert_with(|| self.render_cell_content(cell).trim().to_string());
+                        row_output.push_str(&format!(" {text} |"));
                     }
-                }
-            } else {
-                for slot in &slots {
-                    match slot {
-                        Some(cell) => {
-                            let text = self.render_cell_content(cell);
-                            row_output.push_str(&format!(" {} |", text.trim()));
-                        }
-                        None => row_output.push_str(" |"),
-                    }
+                    None => row_output.push_str(" |"),
                 }
             }
             output.push_str(&row_output);
@@ -1077,6 +1053,39 @@ fn escape_html(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+}
+
+/// A table's cells on a flat grid, one entry per position: each cell at the position it starts
+/// at ([`Table::cell_columns`]). With `fill`, every position a merge covers holds the cell that
+/// owns it too -- clipped to the table, and a position already holding a cell keeps it.
+fn lay_out(table: &Table, width: usize, fill: bool) -> Vec<Vec<Option<&TableCell>>> {
+    let starts = table.cell_columns();
+    let mut grid: Vec<Vec<Option<&TableCell>>> = vec![vec![None; width]; table.rows.len()];
+    for ((row, starts), slots) in table.rows.iter().zip(&starts).zip(&mut grid) {
+        for (cell, &col) in row.cells.iter().zip(starts) {
+            if let Some(slot) = slots.get_mut(col) {
+                *slot = Some(cell);
+            }
+        }
+    }
+    if fill {
+        let height = grid.len();
+        for (row_idx, (row, starts)) in table.rows.iter().zip(&starts).enumerate() {
+            for (cell, &col) in row.cells.iter().zip(starts) {
+                let row_end = (row_idx + cell.rowspan.max(1) as usize).min(height);
+                let col_end = (col + cell.colspan.max(1) as usize).min(width);
+                for slots in &mut grid[row_idx..row_end] {
+                    for slot in slots[col.min(col_end)..col_end]
+                        .iter_mut()
+                        .filter(|slot| slot.is_none())
+                    {
+                        *slot = Some(cell);
+                    }
+                }
+            }
+        }
+    }
+    grid
 }
 
 #[cfg(test)]
@@ -2421,6 +2430,45 @@ mod table_cell_content_tests {
         );
         // The default still leaves the covered positions empty.
         assert!(render_rows(rows()).contains("| | AI 튜터 |"));
+    }
+
+    /// Two merges that claim the same position -- a table the format should not hold -- leave
+    /// it to the cell that reached it first, row by row, as the other two renderers do.
+    #[test]
+    fn repeat_leaves_a_position_two_merges_claim_to_the_first() {
+        let md = render_rows_with(
+            repeat(),
+            vec![
+                vec![TableCell::text("h1"), TableCell::text("h2")],
+                vec![TableCell::text("P"), spanned("Q", 2, 1)],
+                // R starts in column 0 and spans into column 1, which Q's merge already holds.
+                vec![spanned("R", 1, 2)],
+            ],
+        );
+        let rows = table_rows(&md);
+        assert_eq!(rows[3], "| R | Q |", "{md}");
+    }
+
+    /// A merged cell is rendered once and its text written into every position it covers:
+    /// a footnote in it is one note, referenced from each row, not one note per row.
+    #[test]
+    fn repeat_keeps_one_footnote_for_a_merged_cell() {
+        let mut noted = spanned("교육", 2, 1);
+        noted.content[0]
+            .content
+            .push(InlineContent::Footnote("2026 기준".to_string()));
+        let md = render_rows_with(
+            repeat(),
+            vec![
+                vec![TableCell::text("분야"), TableCell::text("사업명")],
+                vec![noted, TableCell::text("디지털 교과서")],
+                vec![TableCell::text("AI 튜터")],
+            ],
+        );
+        let rows = table_rows(&md);
+        assert_eq!(rows[2], "| 교육[^1-1] | 디지털 교과서 |", "{md}");
+        assert_eq!(rows[3], "| 교육[^1-1] | AI 튜터 |", "{md}");
+        assert_eq!(md.matches("]: 2026 기준").count(), 1, "{md}");
     }
 
     #[test]
