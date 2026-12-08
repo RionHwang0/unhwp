@@ -16,6 +16,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are now read as paragraphs of their own, after the paragraph that anchors them (in a table cell,
   as paragraphs of the cell), as tables anchored in a paragraph already are.
 
+## [0.25.0] - 2026-12-05
+
+### Added
+
+- **`TableFallback::Repeat`: a Markdown table in which a merged cell's text fills every cell it
+  spans.** With the default, a row under a vertical merge has an empty first cell, so a row read
+  on its own -- a search hit, a chunk handed to a language model -- no longer says which group it
+  belongs to. `Repeat` writes the merged text into each position the merge covers, across rows and
+  columns. Available as `"repeat"` in the FFI options JSON and the Python binding,
+  `TableFallback.Repeat` in the .NET binding, and `--table-mode repeat` on the command line.
+  Tables without merged cells render as before. (#7, @RionHwang0)
+
+### Fixed
+
+- **Nested lists in Markdown were indented two spaces per level, which nests only under a bullet.**
+  Under `1. ` an item's content starts at the fourth column, so a sub-item indented two spaces ended
+  the numbered list and started a new one (CommonMark 0.31, 5.2). A sub-item is now indented to its
+  parent item's content column -- three spaces under `1. `, two under `- ` -- and an item with no
+  parent item before it is written at the margin instead of four spaces in, where it joined the
+  paragraph above or became a code block.
+
 ## [0.24.2] - 2026-12-02
 
 ### Changed
@@ -1056,7 +1077,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `thiserror` for error types
 - `bytes` for buffer handling
 
-[Unreleased]: https://github.com/iyulab/unhwp/compare/v0.24.2...HEAD
+[Unreleased]: https://github.com/iyulab/unhwp/compare/v0.25.0...HEAD
+[0.25.0]: https://github.com/iyulab/unhwp/compare/v0.24.2...v0.25.0
 [0.24.2]: https://github.com/iyulab/unhwp/compare/v0.24.1...v0.24.2
 [0.24.1]: https://github.com/iyulab/unhwp/compare/v0.24.0...v0.24.1
 [0.24.0]: https://github.com/iyulab/unhwp/compare/v0.23.1...v0.24.0

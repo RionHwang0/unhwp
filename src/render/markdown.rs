@@ -43,6 +43,37 @@ pub struct MarkdownRenderer {
     image_id_to_filename: HashMap<String, String>,
     /// The footnotes referenced in the section being rendered.
     notes: SectionNotes,
+    /// The list items open at the point rendering has reached.
+    open_items: RefCell<OpenItems>,
+}
+
+/// The list items still open at the point the renderer has reached, as (level, the column
+/// their content starts at).
+///
+/// A nested item belongs to the item above it only if it is indented to that item's
+/// content column -- the parent's indentation plus the width of its marker, `1. ` three,
+/// `- ` two (CommonMark 0.31, 5.2). A fixed indentation per level is right under one marker
+/// width and wrong under the others.
+#[derive(Debug, Default)]
+struct OpenItems(Vec<(u8, usize)>);
+
+impl OpenItems {
+    /// Open an item at `level` whose marker is `marker_width` columns wide; returns the
+    /// indentation to write it at. An item nests under the nearest open item of a lower
+    /// level; with none, it is written at the margin.
+    fn open(&mut self, level: u8, marker_width: usize) -> usize {
+        while self.0.last().is_some_and(|&(open, _)| open >= level) {
+            self.0.pop();
+        }
+        let indent = self.0.last().map_or(0, |&(_, column)| column);
+        self.0.push((level, indent + marker_width));
+        indent
+    }
+
+    /// Something other than a list item was written: the list has ended.
+    fn close_all(&mut self) {
+        self.0.clear();
+    }
 }
 
 /// The footnotes of one section: each reference is numbered as it is met, and the bodies are
@@ -63,6 +94,7 @@ impl MarkdownRenderer {
             options,
             image_id_to_filename: HashMap::new(),
             notes: SectionNotes::default(),
+            open_items: RefCell::default(),
         }
     }
 
@@ -78,6 +110,7 @@ impl MarkdownRenderer {
             options: self.options.clone(),
             image_id_to_filename: Self::build_image_mapping(document),
             notes: SectionNotes::default(),
+            open_items: RefCell::default(),
         };
 
         // If heading analysis is enabled, use the analyzer
@@ -104,9 +137,10 @@ impl MarkdownRenderer {
     }
 
     /// Starts counting the footnotes of the section with 0-based `index`.
-    fn begin_section_notes(&self, index: usize) {
+    fn begin_section(&self, index: usize) {
         self.notes.section.set(index + 1);
         self.notes.bodies.borrow_mut().clear();
+        self.open_items.borrow_mut().close_all();
     }
 
     /// A footnote's reference, `[^section-n]`; its text is kept for the definition written
@@ -183,6 +217,7 @@ impl MarkdownRenderer {
                 ..opts.clone()
             },
             notes: SectionNotes::default(),
+            open_items: RefCell::default(),
         };
 
         let mut output = String::new();
@@ -191,7 +226,7 @@ impl MarkdownRenderer {
             output.push_str(&format!("<!-- section {} -->\n\n", section.index));
         }
 
-        renderer.begin_section_notes(section.index);
+        renderer.begin_section(section.index);
         for block in &section.content {
             match block {
                 Block::Paragraph(para) => {
@@ -226,7 +261,7 @@ impl MarkdownRenderer {
             if self.options.section_markers == super::SectionMarkerStyle::Comment {
                 output.push_str(&format!("<!-- section {} -->\n\n", section.index));
             }
-            self.begin_section_notes(section.index);
+            self.begin_section(section.index);
             for block in &section.content {
                 match block {
                     Block::Paragraph(para) => {
@@ -275,7 +310,7 @@ impl MarkdownRenderer {
             if self.options.section_markers == super::SectionMarkerStyle::Comment {
                 output.push_str(&format!("<!-- section {} -->\n\n", section.index));
             }
-            self.begin_section_notes(section.index);
+            self.begin_section(section.index);
             for block in &section.content {
                 match block {
                     Block::Paragraph(para) => {
@@ -409,20 +444,20 @@ impl MarkdownRenderer {
         // List prefix
         let mut is_list_item = style.list_style.is_some();
         if let Some(ref list_style) = style.list_style {
-            let indent = "  ".repeat(style.indent_level as usize);
-            output.push_str(&indent);
-
-            match list_style {
-                ListStyle::Ordered => output.push_str("1. "),
-                ListStyle::Unordered => {
-                    output.push(self.options.list_marker);
-                    output.push(' ');
-                }
-                ListStyle::CustomBullet(c) => {
-                    output.push(*c);
-                    output.push(' ');
-                }
-            }
+            let marker = match list_style {
+                ListStyle::Ordered => "1. ".to_string(),
+                ListStyle::Unordered => format!("{} ", self.options.list_marker),
+                ListStyle::CustomBullet(c) => format!("{c} "),
+            };
+            let indent = self
+                .open_items
+                .borrow_mut()
+                .open(style.indent_level, marker.chars().count());
+            output.push_str(&" ".repeat(indent));
+            output.push_str(&marker);
+        } else if para.has_text_content() || para.is_image_only() {
+            // A paragraph of text ends the list; an empty one is spacing and does not.
+            self.open_items.borrow_mut().close_all();
         }
 
         // Bullet/blockquote mapping: convert leading bullet characters to
@@ -649,6 +684,7 @@ impl MarkdownRenderer {
     /// table follows the one that holds it -- depth first, the order
     /// [`Table::with_nested_tables`] lists them in.
     fn render_table(&self, table: &Table, output: &mut String) {
+        self.open_items.borrow_mut().close_all();
         self.render_table_body(table, output);
         for row in &table.rows {
             for cell in &row.cells {
@@ -711,7 +747,8 @@ impl MarkdownRenderer {
         }
 
         // Render all tables as markdown, including those with rowspan
-        // Rowspan cells are expanded: content appears in first row, subsequent rows get empty cells
+        // Rowspan cells are expanded: content appears in first row, subsequent rows get empty
+        // cells (or repeat it, with `TableFallback::Repeat`)
         self.render_table_markdown_with_rowspan(table, output);
     }
 
@@ -720,25 +757,34 @@ impl MarkdownRenderer {
     /// Each cell is placed at its grid column ([`Table::cell_columns`]); the columns a merge
     /// covers — the tail of a horizontal span, and the columns a vertical span occupies in the
     /// rows below — are empty, so every row is as wide as the table and no value shifts out
-    /// from under its heading.
+    /// from under its heading. With [`TableFallback::Repeat`] those positions repeat the
+    /// merged cell's text instead.
     fn render_table_markdown_with_rowspan(&self, table: &Table, output: &mut String) {
         let total_cols = table.column_count();
         if total_cols == 0 {
             return;
         }
 
-        for (row_idx, (row, cols)) in table.rows.iter().zip(table.cell_columns()).enumerate() {
-            let mut slots: Vec<Option<&TableCell>> = vec![None; total_cols];
-            for (cell, col) in row.cells.iter().zip(cols) {
-                slots[col] = Some(cell);
-            }
+        // The alignments come from where the cells start, whichever positions they are written in.
+        let starts = lay_out(table, total_cols, false);
+        let written = lay_out(
+            table,
+            total_cols,
+            self.options.table_fallback == TableFallback::Repeat,
+        );
 
+        // Each cell is rendered once, where it is first written: a merged cell written into
+        // several positions is one cell, and rendering it registers its footnotes.
+        let mut rendered: HashMap<*const TableCell, String> = HashMap::new();
+        for (row_idx, (slots, written)) in starts.iter().zip(&written).enumerate() {
             let mut row_output = String::from("|");
-            for slot in &slots {
+            for slot in written {
                 match slot {
                     Some(cell) => {
-                        let text = self.render_cell_content(cell);
-                        row_output.push_str(&format!(" {} |", text.trim()));
+                        let text = rendered
+                            .entry(std::ptr::from_ref(*cell))
+                            .or_insert_with(|| self.render_cell_content(cell).trim().to_string());
+                        row_output.push_str(&format!(" {text} |"));
                     }
                     None => row_output.push_str(" |"),
                 }
@@ -1009,6 +1055,39 @@ fn escape_html(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// A table's cells on a flat grid, one entry per position: each cell at the position it starts
+/// at ([`Table::cell_columns`]). With `fill`, every position a merge covers holds the cell that
+/// owns it too -- clipped to the table, and a position already holding a cell keeps it.
+fn lay_out(table: &Table, width: usize, fill: bool) -> Vec<Vec<Option<&TableCell>>> {
+    let starts = table.cell_columns();
+    let mut grid: Vec<Vec<Option<&TableCell>>> = vec![vec![None; width]; table.rows.len()];
+    for ((row, starts), slots) in table.rows.iter().zip(&starts).zip(&mut grid) {
+        for (cell, &col) in row.cells.iter().zip(starts) {
+            if let Some(slot) = slots.get_mut(col) {
+                *slot = Some(cell);
+            }
+        }
+    }
+    if fill {
+        let height = grid.len();
+        for (row_idx, (row, starts)) in table.rows.iter().zip(&starts).enumerate() {
+            for (cell, &col) in row.cells.iter().zip(starts) {
+                let row_end = (row_idx + cell.rowspan.max(1) as usize).min(height);
+                let col_end = (col + cell.colspan.max(1) as usize).min(width);
+                for slots in &mut grid[row_idx..row_end] {
+                    for slot in slots[col.min(col_end)..col_end]
+                        .iter_mut()
+                        .filter(|slot| slot.is_none())
+                    {
+                        *slot = Some(cell);
+                    }
+                }
+            }
+        }
+    }
+    grid
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1080,6 +1159,60 @@ mod tests {
         let result = renderer.render(&doc).unwrap();
 
         assert!(result.contains("Hello, world!"));
+    }
+
+    fn list_item(text: &str, list_style: ListStyle, level: u8) -> Paragraph {
+        let mut para = Paragraph::text(text);
+        para.style.list_style = Some(list_style);
+        para.style.indent_level = level;
+        para
+    }
+
+    /// A nested item is indented to the content column of the item it belongs to: the width
+    /// of that item's marker (CommonMark 0.31, 5.2) -- three spaces under `1. `, two under
+    /// `- `. Fewer than that under `1. ` and the sub-items end the parent list.
+    #[test]
+    fn test_nested_items_are_indented_to_the_parent_items_content() {
+        let mut doc = Document::new();
+        let mut section = Section::new(0);
+        for para in [
+            list_item("Water levels", ListStyle::Ordered, 0),
+            list_item("North basin", ListStyle::Unordered, 1),
+            list_item("Gauge 7", ListStyle::Ordered, 2),
+            list_item("South basin", ListStyle::Unordered, 1),
+            list_item("Equipment", ListStyle::Ordered, 0),
+        ] {
+            section.push_paragraph(para);
+        }
+        doc.sections.push(section);
+
+        let md = MarkdownRenderer::new(RenderOptions::default())
+            .render(&doc)
+            .unwrap();
+
+        assert!(
+            md.contains(
+                "1. Water levels\n   - North basin\n     1. Gauge 7\n   - South basin\n1. Equipment"
+            ),
+            "got {md:?}"
+        );
+    }
+
+    /// An item with no parent item before it is written at the margin: four spaces after a
+    /// paragraph would make it part of that paragraph, after a blank line a code block.
+    #[test]
+    fn test_an_item_without_a_parent_item_is_not_indented() {
+        let mut doc = Document::new();
+        let mut section = Section::new(0);
+        section.push_paragraph(Paragraph::text("Before."));
+        section.push_paragraph(list_item("Orphan", ListStyle::Unordered, 2));
+        doc.sections.push(section);
+
+        let md = MarkdownRenderer::new(RenderOptions::default())
+            .render(&doc)
+            .unwrap();
+
+        assert!(md.contains("Before.\n\n- Orphan"), "got {md:?}");
     }
 
     /// Two sections, each with a footnote whose body holds brackets.
@@ -2209,6 +2342,10 @@ mod table_cell_content_tests {
     }
 
     fn render_rows(rows: Vec<Vec<TableCell>>) -> String {
+        render_rows_with(RenderOptions::default(), rows)
+    }
+
+    fn render_rows_with(options: RenderOptions, rows: Vec<Vec<TableCell>>) -> String {
         let mut doc = Document::new();
         let mut section = Section::new(0);
         let table = Table {
@@ -2225,9 +2362,7 @@ mod table_cell_content_tests {
         };
         section.content.push(Block::Table(table));
         doc.sections.push(section);
-        MarkdownRenderer::new(RenderOptions::default())
-            .render(&doc)
-            .unwrap()
+        MarkdownRenderer::new(options).render(&doc).unwrap()
     }
 
     fn spanned(text: &str, rowspan: u32, colspan: u32) -> TableCell {
@@ -2259,6 +2394,148 @@ mod table_cell_content_tests {
         let rows: Vec<&str> = md.lines().filter(|l| l.starts_with('|')).collect();
         assert_eq!(rows[2], "| | c | d |", "{md}");
         assert_eq!(rows[3], "| e | f | g |", "{md}");
+    }
+
+    fn table_rows(md: &str) -> Vec<&str> {
+        md.lines().filter(|l| l.starts_with('|')).collect()
+    }
+
+    fn repeat() -> RenderOptions {
+        RenderOptions::default().with_table_fallback(TableFallback::Repeat)
+    }
+
+    #[test]
+    fn repeat_writes_a_vertical_merge_into_every_row_it_spans() {
+        let rows = || {
+            vec![
+                vec![TableCell::text("분야"), TableCell::text("사업명")],
+                vec![spanned("교육", 3, 1), TableCell::text("디지털 교과서")],
+                vec![TableCell::text("AI 튜터")],
+                vec![TableCell::text("교원 연수")],
+                vec![TableCell::text("복지"), TableCell::text("돌봄 지원")],
+            ]
+        };
+        let md = render_rows_with(repeat(), rows());
+        assert_eq!(
+            table_rows(&md),
+            [
+                "| 분야 | 사업명 |",
+                "| :--- | :--- |",
+                "| 교육 | 디지털 교과서 |",
+                "| 교육 | AI 튜터 |",
+                "| 교육 | 교원 연수 |",
+                "| 복지 | 돌봄 지원 |",
+            ],
+            "{md}"
+        );
+        // The default still leaves the covered positions empty.
+        assert!(render_rows(rows()).contains("| | AI 튜터 |"));
+    }
+
+    /// Two merges that claim the same position -- a table the format should not hold -- leave
+    /// it to the cell that reached it first, row by row, as the other two renderers do.
+    #[test]
+    fn repeat_leaves_a_position_two_merges_claim_to_the_first() {
+        let md = render_rows_with(
+            repeat(),
+            vec![
+                vec![TableCell::text("h1"), TableCell::text("h2")],
+                vec![TableCell::text("P"), spanned("Q", 2, 1)],
+                // R starts in column 0 and spans into column 1, which Q's merge already holds.
+                vec![spanned("R", 1, 2)],
+            ],
+        );
+        let rows = table_rows(&md);
+        assert_eq!(rows[3], "| R | Q |", "{md}");
+    }
+
+    /// A merged cell is rendered once and its text written into every position it covers:
+    /// a footnote in it is one note, referenced from each row, not one note per row.
+    #[test]
+    fn repeat_keeps_one_footnote_for_a_merged_cell() {
+        let mut noted = spanned("교육", 2, 1);
+        noted.content[0]
+            .content
+            .push(InlineContent::Footnote("2026 기준".to_string()));
+        let md = render_rows_with(
+            repeat(),
+            vec![
+                vec![TableCell::text("분야"), TableCell::text("사업명")],
+                vec![noted, TableCell::text("디지털 교과서")],
+                vec![TableCell::text("AI 튜터")],
+            ],
+        );
+        let rows = table_rows(&md);
+        assert_eq!(rows[2], "| 교육[^1-1] | 디지털 교과서 |", "{md}");
+        assert_eq!(rows[3], "| 교육[^1-1] | AI 튜터 |", "{md}");
+        assert_eq!(md.matches("]: 2026 기준").count(), 1, "{md}");
+    }
+
+    #[test]
+    fn repeat_writes_a_horizontal_merge_into_every_column_it_spans() {
+        let md = render_rows_with(
+            repeat(),
+            vec![
+                vec![TableCell::text("구분"), spanned("2027년", 1, 2)],
+                vec![
+                    TableCell::text(""),
+                    TableCell::text("상반기"),
+                    TableCell::text("하반기"),
+                ],
+                vec![
+                    TableCell::text("예산"),
+                    TableCell::text("10"),
+                    TableCell::text("12"),
+                ],
+            ],
+        );
+        let rows = table_rows(&md);
+        assert_eq!(rows[0], "| 구분 | 2027년 | 2027년 |", "{md}");
+        assert_eq!(rows[3], "| 예산 | 10 | 12 |", "{md}");
+    }
+
+    #[test]
+    fn repeat_fills_a_block_merge_and_keeps_later_cells_in_their_columns() {
+        let md = render_rows_with(
+            repeat(),
+            vec![
+                vec![spanned("A", 2, 2), TableCell::text("b")],
+                vec![TableCell::text("c")],
+                vec![
+                    TableCell::text("d"),
+                    TableCell::text("e"),
+                    TableCell::text("f"),
+                ],
+            ],
+        );
+        let rows = table_rows(&md);
+        assert_eq!(rows[0], "| A | A | b |", "{md}");
+        assert_eq!(rows[2], "| A | A | c |", "{md}");
+        assert_eq!(rows[3], "| d | e | f |", "{md}");
+    }
+
+    #[test]
+    fn repeat_clips_a_span_that_runs_past_the_table() {
+        let md = render_rows_with(
+            repeat(),
+            vec![
+                vec![spanned("A", 5, 1), TableCell::text("b")],
+                vec![TableCell::text("c")],
+            ],
+        );
+        assert_eq!(table_rows(&md).len(), 3, "{md}");
+        assert!(md.contains("| A | c |"), "{md}");
+    }
+
+    #[test]
+    fn repeat_leaves_tables_without_merges_unchanged() {
+        let rows = || {
+            vec![
+                vec![TableCell::text("a"), TableCell::text("b")],
+                vec![TableCell::text("c"), TableCell::text("d")],
+            ]
+        };
+        assert_eq!(render_rows_with(repeat(), rows()), render_rows(rows()));
     }
 
     #[test]
